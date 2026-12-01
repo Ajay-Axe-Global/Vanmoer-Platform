@@ -50,10 +50,14 @@ HEADER_ALIASES: dict[str, list[str]] = {
     "container_type": ["cnt type", "container type"],
     "article":        ["article number", "article no", "article nr", "article"],
     "product":        ["product"],
-    "bags":           ["number of bags", "no of bags", "nr of bags", "bags", "bags qty"],
+    "bags":           ["number of bags", "no of bags", "nr of bags", "bags", "bags qty",
+                       # form v2 renamed "Nr. of Bags" to this:
+                       "quantity lot nr 2", "quantity lot no 2", "quantity lot 2"],
     "lot":            ["lot nr 2", "lot no 2", "lot number 2", "lot 2"],
     # "form" layout only — this column holds the CONTAINER number there.
     "lot1":           ["lot nr 1", "lot no 1", "lot number 1", "lot 1"],
+    # form v2 — pallets of full bags for that row (used for the pallet check)
+    "full_pallets":   ["full pallets"],
     "quantity_mt":    ["quantity mt per fcl", "quantity mt", "quantity"],
     "bag_size":       ["sugar product 25kg 50 kg bb", "sugar product"],
     # Optional OP columns — never required; the UI supplies a fallback.
@@ -219,6 +223,9 @@ def extract_embedded_image(path: str, out_path: str) -> bool:
 FORM_REQUIRED = ("bl_no", "lot1", "lot", "bags")
 _CONTAINER_RE = re.compile(r"^[A-Z]{4}\d{7}$")
 _FINAL_COUNT_RE = re.compile(r"final\s+pallet\s+count[^0-9]*(\d[\d,.]*)", re.IGNORECASE)
+# form v2: "Multi container; one batch Pallets count: 1" — mixed pallets on
+# top of the per-row full pallets.
+_MIXED_COUNT_RE = re.compile(r"multi\s+container.*?pallets?\s+count[^0-9]*(\d[\d,.]*)", re.IGNORECASE)
 
 
 def _form_header(raw: pd.DataFrame) -> tuple[int, dict[str, int]] | None:
@@ -238,11 +245,11 @@ def _form_header(raw: pd.DataFrame) -> tuple[int, dict[str, int]] | None:
     return None
 
 
-def _final_pallet_count(book: pd.ExcelFile) -> int:
+def _advise_count(book: pd.ExcelFile, pattern: re.Pattern) -> int:
     for name in book.sheet_names:
         sheet = pd.read_excel(book, sheet_name=name, header=None, dtype=str)
         for val in sheet.to_numpy().ravel():
-            m = _FINAL_COUNT_RE.search(s(val))
+            m = pattern.search(s(val))
             if m:
                 return int(_parse_number(m.group(1)))
     return 0
@@ -258,6 +265,7 @@ def _extract_form(book: pd.ExcelFile, sheet_name: str, raw: pd.DataFrame,
                                "purchase_contract", "origin", "supplier")}
     by_container: dict[str, dict] = {}
     warnings = []
+    full_pallets = 0
     for i in range(header_idx + 1, len(raw)):
         row = raw.iloc[i]
         for k in carried:
@@ -295,16 +303,28 @@ def _extract_form(book: pd.ExcelFile, sheet_name: str, raw: pd.DataFrame,
             }
         if not lot:
             warnings.append(f"[!]  LOT — {cid}: sheet row {i + 1} has {bags} bags but a blank Lot Nr. 2")
-        c["lots"].append((lot, bags))
+        # v2 splits one lot over several rows (full pallets + leftover bags)
+        # — same container + same lot is ONE output row with the bags summed.
+        for k, (existing_lot, existing_bags) in enumerate(c["lots"]):
+            if existing_lot == lot:
+                c["lots"][k] = (lot, existing_bags + bags)
+                break
+        else:
+            c["lots"].append((lot, bags))
         c["bags"] += bags
+        full_pallets += int(_parse_number(cell(row, "full_pallets")))
 
-    final_count = _final_pallet_count(book)
+    final_count = _advise_count(book, _FINAL_COUNT_RE)
     return {
         "format": "form",
         "sheet": sheet_name,
         "containers": list(by_container.values()),
         "warnings": warnings,
         "final_pallet_count": final_count,
+        # v2 only (0 when the sheet has no "Full pallets" column)
+        "has_full_pallets": "full_pallets" in cols,
+        "full_pallets": full_pallets,
+        "mixed_pallets": _advise_count(book, _MIXED_COUNT_RE),
     }
 
 

@@ -65,8 +65,19 @@ def validate(packing_list: dict) -> list[str]:
     if packing_list.get("format") == "form":
         total = sum(c["bags"] for c in containers)
         final = packing_list.get("final_pallet_count") or 0
+        pallets = packing_list.get("full_pallets", 0) + packing_list.get("mixed_pallets", 0)
         if final and final == total:
+            # Big bags: one bag per pallet, so bags = pallets.
             results.append(f"[OK] FINAL COUNT — lot rows sum to {total} = Final Advise pallet count for the BL ({final})")
+        elif final and packing_list.get("has_full_pallets"):
+            # Small bags on pallets: compare pallets, not bags.
+            label = f"{packing_list.get('full_pallets', 0)} full + {packing_list.get('mixed_pallets', 0)} mixed pallets"
+            if pallets == final:
+                results.append(f"[OK] FINAL COUNT — {label} = Final Advise pallet count for the BL ({final}); "
+                               f"{total} bags in total")
+            else:
+                results.append(f"[!]  FINAL COUNT — {label} = {pallets} vs Final Advise pallet count {final} "
+                               f"({total} bags in total) — check the sheet")
         elif final:
             results.append(f"[X]  FINAL COUNT — lot rows sum to {total} but Final Advise says {final} for the BL "
                            f"— check the Input sheet")

@@ -50,8 +50,10 @@ HEADER_ALIASES: dict[str, list[str]] = {
     "container_type": ["cnt type", "container type"],
     "article":        ["article number", "article no", "article nr", "article"],
     "product":        ["product"],
-    "bags":           ["number of bags", "no of bags", "bags", "bags qty"],
+    "bags":           ["number of bags", "no of bags", "nr of bags", "bags", "bags qty"],
     "lot":            ["lot nr 2", "lot no 2", "lot number 2", "lot 2"],
+    # "form" layout only — this column holds the CONTAINER number there.
+    "lot1":           ["lot nr 1", "lot no 1", "lot number 1", "lot 1"],
     "quantity_mt":    ["quantity mt per fcl", "quantity mt", "quantity"],
     "bag_size":       ["sugar product 25kg 50 kg bb", "sugar product"],
     # Optional OP columns — never required; the UI supplies a fallback.
@@ -200,12 +202,125 @@ def extract_embedded_image(path: str, out_path: str) -> bool:
     return False
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# "FORM" LAYOUT — Inbound form workbook (sheets "Input" / "Overview" /
+# "Final Advise"), e.g. "MEDUE5359744 - 104 BB ... new form.xlsx"
+# ═══════════════════════════════════════════════════════════════════════════
+# Header row 1 on the data sheet: B/L | Vessel | Shipping company | ETA |
+# CNT type | Article number | Product | Purchase contract | Crop year |
+# Origin | Supplier | Warehouse | (blank) | Lot Nr. 1 | Lot Nr. 2 |
+# Nr. of Bags | Put on CP1/EPAL
+#   - ONE ROW PER (container, lot); "Lot Nr. 1" holds the CONTAINER number,
+#     "Lot Nr. 2" the lot, "Nr. of Bags" that lot's bags. No lot image.
+#   - Shipment fields (B/L, type, article, product, contract, origin,
+#     supplier) are printed on the first row only -> carried down.
+#   - "Final Advise" sheet states "Final Pallet count for the BL: <n>" —
+#     used as a check against the summed bags.
+FORM_REQUIRED = ("bl_no", "lot1", "lot", "bags")
+_CONTAINER_RE = re.compile(r"^[A-Z]{4}\d{7}$")
+_FINAL_COUNT_RE = re.compile(r"final\s+pallet\s+count[^0-9]*(\d[\d,.]*)", re.IGNORECASE)
+
+
+def _form_header(raw: pd.DataFrame) -> tuple[int, dict[str, int]] | None:
+    """Header row of the "form" layout: has Lot Nr. 1 + Lot Nr. 2 + bags and
+    NO container column (that's what tells it apart from the old layout)."""
+    for i in range(min(HEADER_SCAN_ROWS, len(raw))):
+        match: dict[str, int] = {}
+        for pos, cell in enumerate(raw.iloc[i].tolist()):
+            norm = _normalize_header(cell)
+            if not norm:
+                continue
+            for field, aliases in HEADER_ALIASES.items():
+                if field not in match and norm in aliases:
+                    match[field] = pos
+        if all(f in match for f in FORM_REQUIRED) and "container" not in match:
+            return i, match
+    return None
+
+
+def _final_pallet_count(book: pd.ExcelFile) -> int:
+    for name in book.sheet_names:
+        sheet = pd.read_excel(book, sheet_name=name, header=None, dtype=str)
+        for val in sheet.to_numpy().ravel():
+            m = _FINAL_COUNT_RE.search(s(val))
+            if m:
+                return int(_parse_number(m.group(1)))
+    return 0
+
+
+def _extract_form(book: pd.ExcelFile, sheet_name: str, raw: pd.DataFrame,
+                  header_idx: int, cols: dict[str, int]) -> dict:
+    def cell(row, field):
+        pos = cols.get(field)
+        return s(row.iloc[pos]).strip() if pos is not None else ""
+
+    carried = {k: "" for k in ("bl_no", "container_type", "article", "product",
+                               "purchase_contract", "origin", "supplier")}
+    by_container: dict[str, dict] = {}
+    warnings = []
+    for i in range(header_idx + 1, len(raw)):
+        row = raw.iloc[i]
+        for k in carried:
+            carried[k] = cell(row, k) or carried[k]
+
+        container_raw = re.sub(r"\s+", "", cell(row, "lot1")).upper()
+        lot = _clean_lot_text(cell(row, "lot"))
+        bags = int(_parse_number(cell(row, "bags")))
+        if not container_raw and not lot and not bags:
+            continue  # blank / pre-formatted spacer row (only "CP1" filled)
+        if not container_raw:
+            warnings.append(f"[!]  LOT — sheet row {i + 1}: lot {lot or '?'} ({bags} bags) has no container "
+                            f"in Lot Nr. 1 — row skipped")
+            continue
+
+        cid, _ = fix_container_id(container_raw)
+        if not _CONTAINER_RE.match(cid):
+            warnings.append(f"[!]  CONTAINER — sheet row {i + 1}: Lot Nr. 1 value {container_raw!r} doesn't look "
+                            f"like a container number — check the sheet")
+
+        c = by_container.get(cid)
+        if c is None:
+            c = by_container[cid] = {
+                "bl_no":          carried["bl_no"],
+                "container_id":   cid,
+                "container_type": carried["container_type"],
+                "product":        carried["article"] or carried["product"],
+                "purchase_contract": carried["purchase_contract"],
+                "origin":         carried["origin"],
+                "supplier":       carried["supplier"],
+                "bags":           0,
+                "lots":           [],
+                "quantity_mt":    0,
+                "bag_size_kg":    0,
+            }
+        if not lot:
+            warnings.append(f"[!]  LOT — {cid}: sheet row {i + 1} has {bags} bags but a blank Lot Nr. 2")
+        c["lots"].append((lot, bags))
+        c["bags"] += bags
+
+    final_count = _final_pallet_count(book)
+    return {
+        "format": "form",
+        "sheet": sheet_name,
+        "containers": list(by_container.values()),
+        "warnings": warnings,
+        "final_pallet_count": final_count,
+    }
+
+
 def extract_packing_list_excel(path: str) -> dict:
     """Returns {"format": "old"|"new", "containers": [one entry per sheet row],
     "warnings": [...]}. Each container entry: bl_no, container_id,
     container_type, product, purchase_contract, origin, supplier, bags (total),
     lots [(lot, bags), ...], quantity_mt, bag_size_kg."""
     book = pd.ExcelFile(path)
+    if NEW_DATA_SHEET not in book.sheet_names:
+        for name in book.sheet_names:
+            sheet = pd.read_excel(book, sheet_name=name, header=None, dtype=str)
+            sheet = sheet.where(sheet.notna(), "")
+            found = _form_header(sheet)
+            if found:
+                return _extract_form(book, name, sheet, *found)
     fmt = "new" if NEW_DATA_SHEET in book.sheet_names else "old"
     raw = pd.read_excel(book, sheet_name=NEW_DATA_SHEET if fmt == "new" else 0, header=None, dtype=str)
     raw = raw.where(raw.notna(), "")

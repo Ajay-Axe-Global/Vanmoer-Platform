@@ -62,6 +62,18 @@ def validate(packing_list: dict) -> list[str]:
                 results.append(f"[!]  QUANTITY — {cid}: {c['bags']} bags x {c['bag_size_kg']:g} kg = "
                                 f"{expected_mt:g} MT vs sheet Quantity {c['quantity_mt']:g} MT")
 
+    if packing_list.get("format") == "form":
+        total = sum(c["bags"] for c in containers)
+        final = packing_list.get("final_pallet_count") or 0
+        if final and final == total:
+            results.append(f"[OK] FINAL COUNT — lot rows sum to {total} = Final Advise pallet count for the BL ({final})")
+        elif final:
+            results.append(f"[X]  FINAL COUNT — lot rows sum to {total} but Final Advise says {final} for the BL "
+                           f"— check the Input sheet")
+        else:
+            results.append(f"[!]  FINAL COUNT — no \"Final Pallet count for the BL\" found in the workbook; "
+                           f"lot rows sum to {total}")
+
     results.extend(packing_list.get("warnings", []))
     return results
 

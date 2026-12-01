@@ -46,6 +46,8 @@ COLUMN_CONFIG = [
     {"header": "External ID",              "field_key": "external_id",        "width": 22},
     {"header": "External ID/Container No", "field_key": "external_container", "width": 32},
     {"header": "Container No",             "field_key": "container_no",       "width": 16},
+    {"header": "Seal No",                  "field_key": "seal_no",            "width": 16},
+    {"header": "Container Type",           "field_key": "container_type",     "width": 14},
     {"header": "Shipping Line",            "field_key": "shipping_line",      "width": 34},
     {"header": "Ship Name",                "field_key": "ship_name",          "width": 20},
     {"header": "Product",                  "field_key": "product",            "width": 14},

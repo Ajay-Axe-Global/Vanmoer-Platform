@@ -43,7 +43,7 @@ from clients.swiss.inbound.extractor import (
     is_valid_container_id,
 )
 from clients.taewoong.inbound.extractor import _clean_containers, _f, _match_container
-from helpers.doc_common import dump_json, num, s
+from helpers.doc_common import dump_json, normalize_container_type, num, s
 from helpers.gemini_client import call_gemini
 
 SHIPPING_LINE_OPTIONS = list(CARRIER_DISPLAY_MAP.keys()) + ["Other"]
@@ -291,6 +291,11 @@ def reconcile(mbl: dict, pl: dict, an: dict | None) -> dict:
         qty, qsrc = pick("packages", [(p, "Packing List"), (m, "MBL"), (a, "Arrival Notice")])
         gross, gsrc = pick("gross_weight_kg", [(p, "Packing List"), (m, "MBL"), (a, "Arrival Notice")])
         net, nsrc = pick("net_weight_kg", [(p, "Packing List")])
+        # Seal / type: MBL first (the carrier's own record), then Arrival
+        # Notice, then Packing List.
+        seal = next((s(d.get("seal")).strip() for d in (m, a, p) if d and s(d.get("seal")).strip()), "")
+        ctype_raw = next((s(d.get("type")).strip() for d in (m, a, p) if d and s(d.get("type")).strip()), "")
+        ctype = normalize_container_type(ctype_raw) if ctype_raw else ""
 
         if single:
             if not qty:
@@ -300,6 +305,7 @@ def reconcile(mbl: dict, pl: dict, an: dict | None) -> dict:
             if not net:
                 net, nsrc = pl.get("total_net_kg") or 0, "Packing List total"
         records.append({"id": cid, "qty": int(qty), "gross": gross, "net": net,
+                        "seal": seal, "type": ctype,
                         "src": {"qty": qsrc, "gross": gsrc, "net": nsrc}})
     return {"records": records, "single": single}
 
@@ -334,6 +340,10 @@ def validate(mbl: dict, pl: dict, an: dict | None) -> list[str]:
             r.append(f"[!]  CONTAINER — {cid} is not a valid container number (letters missing or check digit fails), verify it")
         else:
             r.append(f"[OK] CONTAINER — {cid}")
+        if not x["seal"]:
+            r.append(f"[!]  SEAL — {cid}: no seal number found on the MBL / Arrival Notice / Packing List, left blank")
+        if not x["type"]:
+            r.append(f"[!]  CONTAINER TYPE — {cid}: not found on the documents, left blank")
         if an is not None and cid not in an_ids:
             r.append(f"[!]  CONTAINER — {cid} is on the MBL but not on the Arrival Notice")
         if an is not None and cid not in mbl_ids:
@@ -382,6 +392,8 @@ def build_rows(mbl: dict, pl: dict, an: dict | None, external_id: str, shipping_
             "external_id":        external_id,
             "external_container": f"{external_id}/{x['id']}",
             "container_no":       x["id"],
+            "seal_no":            x["seal"],
+            "container_type":     x["type"],
             "shipping_line":      shipping_line,
             "ship_name":          ship_name,
             "product":            FIXED_PRODUCT,

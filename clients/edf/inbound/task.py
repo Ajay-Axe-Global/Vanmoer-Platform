@@ -101,7 +101,11 @@ class EdfInboundTask(BaseTask):
         packing_list = extract_packing_list_excel(files["packing_list"])
 
         image_path = files.get("lot_image")
-        if not image_path and packing_list["format"] == "new":
+        if packing_list["format"] == "form":
+            # Lots and bags are typed into the sheet itself — never replace
+            # them with an image's reading.
+            image_path = None
+        elif not image_path and packing_list["format"] == "new":
             embedded = str(Path(files["packing_list"]).parent / "embedded_lot_image.png")
             if not extract_embedded_image(files["packing_list"], embedded):
                 raise ValueError("New-format Packing List needs the lot table image: upload it "

@@ -72,6 +72,15 @@ LB_TO_KG = 2.20462
 # 3-4 = faster but may miss items on dense pages
 PAGES_PER_BATCH = 1
 
+# extract_scanned_pages() batch size. One call for ALL scanned pages broke on
+# a 29-page document: the JSON answer outgrew max_output_tokens
+# (finish_reason=MAX_TOKENS), came back cut off, and the whole extraction was
+# lost. 4 pages per call keeps each answer well inside the budget; TAG NBRs
+# repeated across batches (DETAIL + PALLET PACK LIST pages) are deduped in
+# code below.
+SCANNED_PAGES_PER_CALL = 4
+SCANNED_MAX_OUTPUT_TOKENS = 32768
+
 
 # ─────────────────────────────────────────────────────────────
 # HELPERS
@@ -119,7 +128,7 @@ def _call_gemini_batch(pdf_path: str, page_indices: list) -> list:
     n_pages = len(page_indices)
     prompt = build_scanned_doc_prompt(n_pages)
 
-    parsed = call_gemini(prompt, pdf_bytes=mini_pdf_bytes, max_output_tokens=8192)
+    parsed = call_gemini(prompt, pdf_bytes=mini_pdf_bytes, max_output_tokens=SCANNED_MAX_OUTPUT_TOKENS)
 
     # Normalise: if the model returned a single dict instead of a list,
     # wrap it so callers always get a list.
@@ -188,18 +197,40 @@ def extract_scanned_pages(
         return []
 
     n_pages = len(scanned_indices)
-    print(f"  [*] Sending all {n_pages} scanned page(s) in ONE Gemini call...")
+    batches = _chunk_list(scanned_indices, SCANNED_PAGES_PER_CALL)
+    print(f"  [*] Sending {n_pages} scanned page(s) to Gemini in {len(batches)} call(s) "
+          f"of up to {SCANNED_PAGES_PER_CALL} page(s)...")
 
-    # ── 1. Send entire scanned PDF in one call ──
-    try:
-        all_page_results = _call_gemini_batch(pdf_path, scanned_indices)
-    except Exception as e:
-        print(f"  [!] Gemini call FAILED ({e})")
-        return []
+    # ── 1. One Gemini call per batch. A failed batch loses only its own
+    #       pages (logged loudly), never the whole document. ──
+    all_page_results = []
+    failed_pages = []
+    page_offset = 0
+    for batch in batches:
+        try:
+            results = _call_gemini_batch(pdf_path, batch)
+        except Exception as e:
+            print(f"  [!] Gemini call FAILED for scanned page(s) {page_offset + 1}-{page_offset + len(batch)} ({e})")
+            failed_pages.extend(range(page_offset + 1, page_offset + len(batch) + 1))
+            page_offset += len(batch)
+            continue
+        for r in results:
+            if isinstance(r, dict):
+                # "page" is 1-based within the batch -> make it document-wide
+                try:
+                    r["page"] = page_offset + int(r.get("page", 0) or 0)
+                except (ValueError, TypeError):
+                    pass
+                all_page_results.append(r)
+        page_offset += len(batch)
 
-    # ── 2. Log and flatten — Gemini already deduped across pages ──
+    if failed_pages:
+        print(f"  [!] {len(failed_pages)} scanned page(s) NOT extracted (Gemini failed): "
+              f"{failed_pages} — their TAG NBRs are missing from the output")
+
+    # ── 2. Log and flatten — dedup across pages/batches by TAG NBR ──
     all_items = []
-    seen_tags = set()
+    seen_tags = {}
     rejected = 0
 
     for result in all_page_results:
@@ -234,8 +265,16 @@ def extract_scanned_pages(
 
             tag_key = tag.strip().upper()
             if tag_key in seen_tags:
-                continue  # safety dedup in case model still repeats
-            seen_tags.add(tag_key)
+                # Same TAG on another page (DETAIL vs PALLET PACK LIST, maybe
+                # in a different batch): keep the first, but fill in a W.O.#
+                # or weight it was missing.
+                kept = seen_tags[tag_key]
+                if not kept.get("order_no") and item.get("order_no"):
+                    kept["order_no"] = item["order_no"]
+                if not kept.get("weight_lbs") and item.get("weight_lbs"):
+                    kept["weight_lbs"] = item["weight_lbs"]
+                continue
+            seen_tags[tag_key] = item
             all_items.append(item)
 
     if rejected:

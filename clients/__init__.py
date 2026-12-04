@@ -21,6 +21,7 @@ from clients.sunrise.inbound.task import bp as sunrise_inbound_bp
 from clients.edf.inbound.task import bp as edf_inbound_bp
 from clients.taewoong.inbound.task import bp as taewoong_inbound_bp
 from clients.sealogs.inbound.task import bp as sealogs_inbound_bp
+from clients.braskem.inbound.task import bp as braskem_inbound_bp
 
 TASK_REGISTRY = [
     sabic_outbound_bp,
@@ -38,4 +39,5 @@ TASK_REGISTRY = [
     edf_inbound_bp,
     taewoong_inbound_bp,
     sealogs_inbound_bp,
+    braskem_inbound_bp,
 ]

@@ -24,14 +24,39 @@ from helpers.doc_common import (
 )
 from helpers.gemini_client import call_gemini
 
-FIXED_UNIT = "Big Bags"
+# TMS "Unit" dropdown accepts only: BBG, BAG, CARTON. Braskem ships big bags.
+FIXED_UNIT = "BBG"
 FIXED_WAREHOUSE = "KALISHOEK 1793 [6281]"
 FIXED_INVOICE_FROM = 1
 FIXED_INVOICE_TOTAL = 1
 TOLERANCE_KG = 1.0
 
-UOM_MAP = {"TO": "TON", "T": "TON", "MT": "TON", "TONS": "TON", "TONNE": "TON", "TONNES": "TON",
-           "KGS": "KG", "KILO": "KG", "KILOS": "KG"}
+# TMS "UnitPrice UOM" dropdown accepts only: Tons, Lbs, KGM.
+UOM_MAP = {
+    "TO": "Tons", "T": "Tons", "TN": "Tons", "TON": "Tons", "TONS": "Tons", "MT": "Tons", "MTS": "Tons",
+    "TONNE": "Tons", "TONNES": "Tons",
+    "KG": "KGM", "KGS": "KGM", "KGM": "KGM", "KILO": "KGM", "KILOS": "KGM",
+    "LB": "Lbs", "LBS": "Lbs", "POUND": "Lbs", "POUNDS": "Lbs",
+}
+UOM_ALLOWED = ("Tons", "Lbs", "KGM")
+
+# TMS "Incoterms" dropdown accepts only: C&F, DDP, CFR, CIF, FOB (term only, no place).
+INCOTERM_ALLOWED = ("C&F", "DDP", "CFR", "CIF", "FOB")
+INCOTERM_ALIASES = {"CNF": "C&F", "C+F": "C&F", "C & F": "C&F", "C AND F": "C&F"}
+
+
+def normalize_incoterm(raw):
+    """'CIF ANTWERP' -> 'CIF'; 'CNF' / 'C AND F' -> 'C&F'. Unknown terms returned as printed."""
+    text = " ".join(str(raw or "").upper().split())
+    if not text:
+        return ""
+    for alias, value in INCOTERM_ALIASES.items():
+        if text.startswith(alias):
+            return value
+    for term in INCOTERM_ALLOWED:
+        if text == term or text.startswith(term + " ") or text.startswith(term + ","):
+            return term
+    return text
 TOLERANCE_AMOUNT = 0.05
 
 COUNTRY_NAME_TO_CODE = {
@@ -339,14 +364,14 @@ def build_rows(data: dict) -> list[dict]:
     invoice_date = format_invoice_date(s(inv.get("invoice_date")))
     unit_price = round(parse_number(inv.get("unit_price"), 0.0), 4)
     unit_price_uom = s(inv.get("unit_price_uom")).strip().upper().rstrip(".")
-    # Invoice prints "/TO" (tonnes) — output uses TON / KG.
-    unit_price_uom = UOM_MAP.get(unit_price_uom, unit_price_uom)
+    # Invoice prints "/TO" (tonnes) -> "Tons" (TMS dropdown value).
+    unit_price_uom = UOM_MAP.get(unit_price_uom.lstrip("/").strip(), unit_price_uom)
     invoice_currency = s(inv.get("currency")).strip().upper()
     amount_fob = round(parse_number(inv.get("amount_fob"), 0.0), 2)
     freight_costs = round(parse_number(inv.get("freight_costs"), 0.0), 2)
     insurance_costs = round(parse_number(inv.get("insurance_costs"), 0.0), 2)
     invoice_total = round(parse_number(inv.get("invoice_total"), 0.0), 2)
-    incoterms = s(inv.get("incoterms")).strip()
+    incoterms = normalize_incoterm(inv.get("incoterms"))
 
     pl_lines = pl.get("lines") or []
     if not pl_lines and bl.get("containers"):
@@ -440,6 +465,16 @@ def validate(data: dict, rows: list[dict]) -> list[str]:
     ]
     if missing:
         warnings.append(f"[!] Missing Commercial Invoice fields: {', '.join(missing)}")
+
+    uom = rows[0].get("unit_price_uom", "")
+    if uom not in UOM_ALLOWED:
+        warnings.append(f"[X] UnitPrice UOM \"{uom or '(blank)'}\" is not a TMS dropdown value "
+                        f"({' / '.join(UOM_ALLOWED)}) — pick the right one in the Excel.")
+
+    inco = rows[0].get("incoterms", "")
+    if inco not in INCOTERM_ALLOWED:
+        warnings.append(f"[X] Incoterms \"{inco or '(blank)'}\" is not a TMS dropdown value "
+                        f"({' / '.join(INCOTERM_ALLOWED)}) — pick the right one in the Excel.")
 
     # 2. Container set comparison (PL vs B/L)
     pl_cids = {r["container"] for r in rows if r["container"]}

@@ -317,9 +317,80 @@ const VanmoerAuth = {
           </div>
         </div>`;
     } else {
-      el.textContent = message;
+      const friendly = this._classifyError(message);
+      if (friendly) this._renderErrorCard(el, friendly, message);
+      else el.textContent = message;
     }
     el.classList.add("visible");
+  },
+
+  /**
+   * Maps a raw backend/browser error to { title, hint } for operators.
+   * Returns null when the message is already short, human-readable text
+   * written for the user (e.g. "Missing document: Invoice", "ETA Date is
+   * required.") so those keep showing exactly as before.
+   */
+  _classifyError(message) {
+    const m = message.toLowerCase();
+    const has = (...needles) => needles.some((n) => m.includes(n));
+
+    if (has("failed to fetch", "networkerror", "load failed", "unexpected token '<'", "unexpected token <", "is not valid json")) {
+      return {
+        title: "Could not reach the server",
+        hint: "Check your connection and try again. If it keeps happening, the platform may be restarting; wait a minute and retry.",
+      };
+    }
+    if (/\b(429|503)\b/.test(m) || has("resource exhausted", "rate limit", "unavailable", "deadline exceeded", "timed out", "timeout", "overloaded")) {
+      return {
+        title: "The AI extraction service is busy",
+        hint: "This is temporary. Wait a minute and generate again; no changes to the documents are needed.",
+      };
+    }
+    if (has("pdfreaderror", "eof marker", "cannot open", "not a pdf", "encrypted", "password", "damaged", "corrupt")) {
+      return {
+        title: "One of the uploaded files could not be opened",
+        hint: "Check that each file is a readable, non-password-protected PDF and that it is uploaded in the right slot, then try again.",
+      };
+    }
+    if (has("gemini", "valid json", "json error", "empty text", "finish_reason", "block_reason", "after 3 attempts", "attempts:")) {
+      return {
+        title: "The documents could not be read automatically",
+        hint: "The AI returned an unexpected result for these documents. Try generating once more. If it fails again, check the right documents are in each slot and share the technical details below with the IT team.",
+      };
+    }
+    const technical =
+      message.length > 180 ||
+      /traceback|exception|error:|errno|keyerror|typeerror|valueerror|indexerror|attributeerror|nonetype|\bfile "|line \d+/i.test(message);
+    if (technical) {
+      return {
+        title: "Something went wrong while processing these documents",
+        hint: "Try again. If it fails again, share the technical details below with the IT team.",
+      };
+    }
+    return null;
+  },
+
+  /** Self-contained card (works on dark and light task pages). Raw text is
+   *  inserted with textContent, never innerHTML, so it cannot inject markup. */
+  _renderErrorCard(el, { title, hint }, raw) {
+    el.innerHTML = `
+      <div style="display:flex; gap:14px; align-items:flex-start; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
+        background:#2a1215; border:1px solid #7f1d1d; border-radius:10px; padding:14px 18px; text-align:left;">
+        <div style="flex:0 0 auto; width:30px; height:30px; border-radius:50%; background:#7f1d1d; color:#fecaca;
+          display:flex; align-items:center; justify-content:center; font-weight:700; font-size:16px;">!</div>
+        <div style="flex:1 1 auto; min-width:0;">
+          <div data-f="title" style="font-weight:700; font-size:14px; color:#fca5a5; margin-bottom:4px;"></div>
+          <div data-f="hint" style="font-size:13px; color:#d1d5db; line-height:1.5;"></div>
+          <details style="margin-top:8px;">
+            <summary style="cursor:pointer; font-size:12px; color:#9ca3af;">Technical details</summary>
+            <pre data-f="raw" style="margin:6px 0 0; padding:8px 10px; max-height:180px; overflow:auto; white-space:pre-wrap;
+              word-break:break-word; font-size:11px; color:#d1d5db; background:#1a0b0d; border-radius:6px;"></pre>
+          </details>
+        </div>
+      </div>`;
+    el.querySelector('[data-f="title"]').textContent = title;
+    el.querySelector('[data-f="hint"]').textContent = hint;
+    el.querySelector('[data-f="raw"]').textContent = raw;
   },
 
   /** fetch() wrapper that attaches the Authorization header and handles 401s. */

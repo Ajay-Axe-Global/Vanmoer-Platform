@@ -63,6 +63,35 @@ def _strip_code_fence(text: str) -> str:
     return text
 
 
+_FENCE_JUNK = re.compile(r"(?:\s|```(?:json)?)*")
+
+
+def _parse_json_lenient(text: str):
+    """json.loads, but tolerant of the model emitting several JSON values
+    back to back, typically one fenced ```json block per invoice line item
+    instead of the single object asked for. Returns the value as-is when
+    there is exactly one, otherwise a list of all of them. Anything other
+    than whitespace / code fences between values still raises, so genuinely
+    malformed output is not silently accepted."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as first_err:
+        decoder = json.JSONDecoder()
+        values, pos = [], 0
+        while True:
+            pos = _FENCE_JUNK.match(text, pos).end()
+            if pos >= len(text):
+                break
+            try:
+                value, pos = decoder.raw_decode(text, pos)
+            except json.JSONDecodeError:
+                raise first_err
+            values.append(value)
+        if not values:
+            raise first_err
+        return values[0] if len(values) == 1 else values
+
+
 def _diagnose_empty_response(response) -> str:
     """response.text comes back "" (rather than raising) whenever the model
     produced no visible output part — e.g. a thinking model (gemini-2.5-*)
@@ -140,11 +169,11 @@ def call_gemini(
             if not text:
                 raise RuntimeError(f"Gemini returned empty text ({_diagnose_empty_response(response)})")
             try:
-                return json.loads(text)
+                return _parse_json_lenient(text)
             except json.JSONDecodeError as e:
                 snippet = text[:300].replace("\n", "\\n")
                 raise RuntimeError(
-                    f"Gemini response wasn't valid JSON ({_diagnose_empty_response(response)}); "
+                    f"Gemini response wasn't valid JSON; "
                     f"json error: {e}; response started with: {snippet!r}"
                 ) from e
         except Exception as e:

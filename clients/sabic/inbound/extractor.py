@@ -875,9 +875,14 @@ OUTPUT FORMAT
 
 INVOICE_PROMPT = """You are a shipping-document data extractor. Extract fields from this Commercial Invoice PDF. Return ONLY JSON — no markdown.
 
+Return EXACTLY ONE JSON object for the whole invoice, even when the invoice
+has many line items across several pages. Never return one object per line
+item and never return more than one code block.
+
 - "invoice_no": Invoice Number.
 - "sales_ref": Sales Ref base number before slash (e.g. "4506618575" from "4506618575/0010").
-- "delivery_no": Delivery No base number before slash.
+- "delivery_no": Delivery No base number before slash. If it is not in the
+  header, take it from the "Delivery Number" column of the line items.
 - "product": Product description from line items. This field is placed
   verbatim into the final output, so get it character-for-character exact.
 
@@ -893,7 +898,8 @@ INVOICE_PROMPT = """You are a shipping-document data extractor. Extract fields f
   "C0570D 145" → output "product": "FORTIFY™ C0570D 145", never
   "FORTIFYTM C0570D 145".
 - "shipment_no": Shipment Number.
-- "qty": Total quantity (number).
+- "qty": Total quantity across ALL line items on ALL pages (number), i.e. the
+  sum of the line quantities, not a single line's quantity.
 - "unit": Unit of measure (e.g. "MT").
 
 {
@@ -1497,10 +1503,21 @@ def extract_packing_list(pdf_path: str, mbl: dict = None) -> dict:
 
 def extract_invoice(pdf_path: str) -> dict:
     data = call_gemini(INVOICE_PROMPT, pdf_path=pdf_path)
-    # Gemini sometimes wraps the object in a list (e.g. [{...}]) — the
-    # prompt asks for a single object, so unwrap to the first dict.
+    # Gemini sometimes returns a list instead of the single object asked for:
+    # either [{...}] or, on multi-line invoices, one object per line item.
+    # Merge: first non-empty value per field, qty summed across the lines.
     if isinstance(data, list):
-        data = next((d for d in data if isinstance(d, dict)), {})
+        dicts = [d for d in data if isinstance(d, dict)]
+        merged: dict = {}
+        for d in dicts:
+            for k, v in d.items():
+                if k != "qty" and merged.get(k) in (None, "") and v not in (None, ""):
+                    merged[k] = v
+        if len(dicts) > 1:
+            merged["qty"] = sum(_num(d.get("qty"), 0) for d in dicts)
+        elif dicts:
+            merged["qty"] = dicts[0].get("qty")
+        data = merged
     _dump_json(pdf_path, "invoice.json", data)
     return data
 

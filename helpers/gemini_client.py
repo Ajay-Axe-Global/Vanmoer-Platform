@@ -66,17 +66,52 @@ def _strip_code_fence(text: str) -> str:
 _FENCE_JUNK = re.compile(r"(?:\s|```(?:json)?)*")
 
 
+# A bare arithmetic expression used as a JSON value, e.g. "qty": 13750 + 9625
+# (seen on SABIC multi-line invoices). Group 1 keeps the preceding : [ or ,
+_NUM = r"-?\d+(?:\.\d+)?"
+_ARITH_VALUE = re.compile(
+    r"([:\[,]\s*)(" + _NUM + r"(?:\s*[+\-]\s*" + _NUM + r")+)(?=\s*[,}\]])"
+)
+_TRAILING_COMMA = re.compile(r",(\s*[}\]])")
+_PY_LITERAL = re.compile(r"([:\[,]\s*)(None|True|False|NaN)(?=\s*[,}\]])")
+_PY_MAP = {"None": "null", "True": "true", "False": "false", "NaN": "null"}
+
+
+def _sum_expression(expr: str) -> str:
+    total = 0.0
+    for sign, num in re.findall(r"([+\-]?)\s*(\d+(?:\.\d+)?)", expr):
+        total += -float(num) if sign == "-" else float(num)
+    return repr(round(total, 6))
+
+
+def _repair_json_text(text: str) -> str:
+    """Fixes the non-JSON habits LLMs fall into: arithmetic instead of a
+    number, trailing commas, Python literals. Only ever applied after a
+    strict parse has already failed."""
+    text = _ARITH_VALUE.sub(lambda m: m.group(1) + _sum_expression(m.group(2)), text)
+    text = _TRAILING_COMMA.sub(r"\1", text)
+    text = _PY_LITERAL.sub(lambda m: m.group(1) + _PY_MAP[m.group(2)], text)
+    return text
+
+
 def _parse_json_lenient(text: str):
-    """json.loads, but tolerant of the model emitting several JSON values
-    back to back, typically one fenced ```json block per invoice line item
-    instead of the single object asked for. Returns the value as-is when
-    there is exactly one, otherwise a list of all of them. Anything other
-    than whitespace / code fences between values still raises, so genuinely
-    malformed output is not silently accepted."""
+    """json.loads, falling back through repairs when the model's output is
+    not strict JSON:
+      1. strict parse;
+      2. _repair_json_text() then parse (arithmetic, trailing commas, ...);
+      3. several JSON values back to back, e.g. one fenced ```json block per
+         invoice line item; returned as a list.
+    Anything still unparseable raises the ORIGINAL error, so genuinely
+    malformed or truncated output is never silently accepted."""
     try:
-        return json.loads(text)
+        return json.loads(text, strict=False)
     except json.JSONDecodeError as first_err:
-        decoder = json.JSONDecoder()
+        text = _repair_json_text(text)
+        try:
+            return json.loads(text, strict=False)
+        except json.JSONDecodeError:
+            pass
+        decoder = json.JSONDecoder(strict=False)
         values, pos = [], 0
         while True:
             pos = _FENCE_JUNK.match(text, pos).end()
@@ -157,11 +192,18 @@ def call_gemini(
     last_err = None
     for attempt in range(MAX_RETRIES + 1):
         try:
+            # JSON mode: Gemini constrains its output to valid JSON, so no
+            # markdown fences, no arithmetic, no second object. Every caller
+            # of this function parses JSON, so it is safe for all clients.
+            # At temperature 0 a retry reproduces the identical bad answer,
+            # so retries nudge the temperature to get a different sample.
+            retry_temp = temperature if attempt == 0 else max(temperature, 0.2 * attempt)
             response = gm.generate_content(
                 parts,
                 generation_config={
-                    "temperature": temperature,
+                    "temperature": retry_temp,
                     "max_output_tokens": max_output_tokens,
+                    "response_mime_type": "application/json",
                 },
             )
             _record_usage(model, getattr(response, "usage_metadata", None), call_label)

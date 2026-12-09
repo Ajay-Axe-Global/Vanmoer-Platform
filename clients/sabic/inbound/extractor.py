@@ -897,9 +897,12 @@ item and never return more than one code block.
   Example: invoice shows FORTIFY with a raised trademark mark, followed by
   "C0570D 145" → output "product": "FORTIFY™ C0570D 145", never
   "FORTIFYTM C0570D 145".
+  Write the product on ONE line (join wrapped lines with a single space) and
+  write each word only once.
 - "shipment_no": Shipment Number.
-- "qty": Total quantity across ALL line items on ALL pages (number), i.e. the
-  sum of the line quantities, not a single line's quantity.
+- "line_qtys": the quantity of EVERY line item on EVERY page, in order, each
+  copied exactly as a plain number (e.g. [13750.000, 9625.000]). Do NOT add
+  them up and do NOT write any arithmetic such as "+"; just list them.
 - "unit": Unit of measure (e.g. "MT").
 
 {
@@ -908,7 +911,7 @@ item and never return more than one code block.
   "delivery_no": "string",
   "product": "string",
   "shipment_no": "string",
-  "qty": number,
+  "line_qtys": [number],
   "unit": "string"
 }"""
 
@@ -1501,23 +1504,47 @@ def extract_packing_list(pdf_path: str, mbl: dict = None) -> dict:
     return result
  
 
+def _clean_product(text) -> str:
+    """Undo the vision model's known symbol mistakes on product names:
+    wrapped lines ("...MLLDPE\\nETHYLENE..."), doubled marks ("SUPEER™™"),
+    and a stray "T" left from a half-corrected raised TM ("SUPEERT™") when
+    the same word appears correctly elsewhere in the text ("SUPEER™")."""
+    s = re.sub(r"\s+", " ", _s(text)).strip()
+    s = re.sub(r"([™®©])\1+", r"\1", s)
+    for word in set(re.findall(r"(\w+)T™", s)):
+        if re.search(rf"\b{re.escape(word)}™", s):
+            s = re.sub(rf"\b{re.escape(word)}T™", f"{word}™", s)
+    return s
+
+
+def _normalise_invoice(data) -> dict:
+    """Whatever shape Gemini returned (one object, [{...}], one object per
+    line item, qty or line_qtys), produce one dict with a numeric "qty"."""
+    dicts = [d for d in (data if isinstance(data, list) else [data]) if isinstance(d, dict)]
+    merged: dict = {}
+    for d in dicts:
+        for k, v in d.items():
+            if k not in ("qty", "line_qtys") and merged.get(k) in (None, "") and v not in (None, ""):
+                merged[k] = v
+
+    line_qtys = []
+    for d in dicts:
+        lq = d.get("line_qtys")
+        if isinstance(lq, list) and lq:
+            line_qtys.extend(_num(q, 0) for q in lq)
+    if line_qtys:
+        merged["qty"] = sum(line_qtys)
+        merged["line_qtys"] = line_qtys
+    else:
+        merged["qty"] = sum(_num(d.get("qty"), 0) for d in dicts)
+
+    if merged.get("product"):
+        merged["product"] = _clean_product(merged["product"])
+    return merged
+
+
 def extract_invoice(pdf_path: str) -> dict:
-    data = call_gemini(INVOICE_PROMPT, pdf_path=pdf_path)
-    # Gemini sometimes returns a list instead of the single object asked for:
-    # either [{...}] or, on multi-line invoices, one object per line item.
-    # Merge: first non-empty value per field, qty summed across the lines.
-    if isinstance(data, list):
-        dicts = [d for d in data if isinstance(d, dict)]
-        merged: dict = {}
-        for d in dicts:
-            for k, v in d.items():
-                if k != "qty" and merged.get(k) in (None, "") and v not in (None, ""):
-                    merged[k] = v
-        if len(dicts) > 1:
-            merged["qty"] = sum(_num(d.get("qty"), 0) for d in dicts)
-        elif dicts:
-            merged["qty"] = dicts[0].get("qty")
-        data = merged
+    data = _normalise_invoice(call_gemini(INVOICE_PROMPT, pdf_path=pdf_path, call_label="invoice"))
     _dump_json(pdf_path, "invoice.json", data)
     return data
 
